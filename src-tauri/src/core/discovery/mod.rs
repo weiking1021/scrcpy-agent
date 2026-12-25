@@ -10,7 +10,7 @@ pub mod service;
 
 use super::adb::{
     AdbEntry, AdbState, MdnsKind, MdnsService, PROPS_COMMAND, Props, SerialKind, parse_props,
-    serial_from_instance,
+    parse_user_address, serial_from_instance,
 };
 use super::adb::api::AdbApi;
 use super::error::CoreError;
@@ -35,25 +35,47 @@ pub enum Action {
 /// When each action was last tried, so failures are not hammered.
 pub type Attempts = HashMap<Action, Instant>;
 
-/// Hardware serial for an adb entry. A device that has not authorised this
-/// computer yet cannot be queried, so its serial is taken from the mDNS
-/// service advertised at the same address; otherwise it would show up twice
-/// (once as `ip:port`, once as its serial).
-fn entry_id(e: &AdbEntry, props: &PropsMap, mdns: &[MdnsService]) -> String {
+/// Whether a device id can be a device's identity. An address is where a device was, not which device it is: it
+/// changes with the network, and one device would be kept under several of them.
+pub fn is_hardware_id(id: &str) -> bool {
+    id.parse::<SocketAddr>().is_err()
+}
+
+/// The one paired device that was last connected at exactly `address`. With none, or with several that claim it,
+/// nothing is said about whose address it is.
+fn known_at(known: &[KnownDevice], address: SocketAddr) -> Option<&KnownDevice> {
+    let mut at_address = known
+        .iter()
+        .filter(|k| is_hardware_id(&k.id) && k.last_address.as_deref().and_then(parse_user_address) == Some(address));
+    let found = at_address.next()?;
+    at_address.next().is_none().then_some(found)
+}
+
+/// The identity of an adb entry: the hardware serial of the device behind it, when that is a fact.
+///
+/// * the serial the device itself reported;
+/// * the serial in the name of the mDNS service adb connected through;
+/// * for an entry at an address: the serial of the mDNS service announced at that address, or else the paired
+///   device that was last connected at exactly that address.
+///
+/// `None` when none of these is known (a device that has not authorised this computer, whose serial could not be
+/// read this time): the entry is then not given an identity, and is not kept under its address.
+fn entry_id(e: &AdbEntry, props: &PropsMap, mdns: &[MdnsService], known: &[KnownDevice]) -> Option<String> {
     if let Some(p) = props.get(&e.serial)
         && !p.serial.is_empty()
     {
-        return p.serial.clone();
+        return Some(p.serial.clone());
     }
-    let from_mdns = match &e.kind {
+    match &e.kind {
         SerialKind::MdnsName { instance } => serial_from_instance(instance, MdnsKind::Connect),
         SerialKind::Network(addr) => mdns
             .iter()
             .filter(|m| m.kind != MdnsKind::Pairing && m.address == *addr)
-            .find_map(MdnsService::serial),
-        SerialKind::Local => None,
-    };
-    from_mdns.unwrap_or_else(|| e.serial.clone())
+            .find_map(MdnsService::serial)
+            .or_else(|| known_at(known, *addr).map(|k| k.id.clone())),
+        // The serial of an entry for a device on a cable is the hardware serial itself.
+        SerialKind::Local => Some(e.serial.clone()),
+    }
 }
 
 /// The network address of a wireless entry.
@@ -107,7 +129,14 @@ pub fn build_devices(
     let mut by_id: BTreeMap<String, Device> = BTreeMap::new();
 
     for e in entries {
-        let id = entry_id(e, props, mdns);
+        let state = entry_state(e);
+        let id = match entry_id(e, props, mdns, known) {
+            Some(id) => id,
+            // Nobody can say which device it is. One that is connected, or waits for the approval on the phone, is
+            // shown (by its address) so that it can be seen; any other leftover of adb is not a device.
+            None if matches!(state, DeviceState::Online | DeviceState::Unauthorized) => e.serial.clone(),
+            None => continue,
+        };
         let p = props.get(&e.serial);
         let kn = known.iter().find(|k| k.id == id);
         let transport = if e.is_wifi() { Transport::Wifi } else { Transport::Usb };
@@ -122,7 +151,6 @@ pub fn build_devices(
             .or_else(|| e.model.clone())
             .or_else(|| kn.map(|k| k.model.clone()))
             .unwrap_or_else(|| id.clone());
-        let state = entry_state(e);
         let dev = Device {
             id: id.clone(),
             name,
@@ -166,7 +194,8 @@ pub fn build_devices(
         );
     }
 
-    for k in known {
+    // A record named by an address (kept by older versions) is not a device.
+    for k in known.iter().filter(|k| is_hardware_id(&k.id)) {
         by_id.entry(k.id.clone()).or_insert_with(|| Device {
             id: k.id.clone(),
             name: k.model.clone(),
@@ -221,7 +250,7 @@ pub fn plan_actions(
         let Some(kn) = known.iter().find(|k| k.id == serial) else { continue };
         let online = entries
             .iter()
-            .any(|e| e.state == AdbState::Device && entry_id(e, props, mdns) == serial);
+            .any(|e| e.state == AdbState::Device && entry_id(e, props, mdns, known).as_deref() == Some(serial.as_str()));
         // Waiting for the user to approve on the phone: reconnecting would
         // only raise the prompt again.
         let waiting = entries.iter().any(|e| {
@@ -305,6 +334,30 @@ pub struct Seen {
     pub android: Option<String>,
     pub sdk: Option<u32>,
     pub address: Option<SocketAddr>,
+}
+
+/// The devices that are online now, as what is kept about them afterwards. Only a device whose identity is known is
+/// kept: one that nobody can name is not remembered under its address.
+pub fn seen_devices(entries: &[AdbEntry], mdns: &[MdnsService], props: &PropsMap, known: &[KnownDevice]) -> Vec<Seen> {
+    entries
+        .iter()
+        .filter(|e| e.state == AdbState::Device)
+        .filter_map(|e| {
+            let id = entry_id(e, props, mdns, known)?;
+            let p = props.get(&e.serial);
+            Some(Seen {
+                model: p
+                    .map(|p| p.model.clone())
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| e.model.clone())
+                    .unwrap_or_else(|| id.clone()),
+                android: p.map(|p| p.android.clone()).filter(|s| !s.is_empty()),
+                sdk: p.and_then(|p| p.sdk),
+                address: entry_address(e, &id, mdns),
+                id,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -508,9 +561,9 @@ impl<A: AdbApi + Send + Sync + 'static> Monitor<A> {
         {
             let mut fallback = self.fallback.lock().unwrap_or_else(PoisonError::into_inner);
             for device in known {
-                let connected = entries
-                    .iter()
-                    .any(|e| e.state == AdbState::Device && entry_id(e, &self.props, &mdns) == device.id);
+                let connected = entries.iter().any(|e| {
+                    e.state == AdbState::Device && entry_id(e, &self.props, &mdns, known).as_deref() == Some(device.id.as_str())
+                });
                 let announced =
                     mdns.iter().any(|m| m.kind != MdnsKind::Pairing && m.serial().as_deref() == Some(device.id.as_str()));
                 if connected || announced {
@@ -558,25 +611,7 @@ impl<A: AdbApi + Send + Sync + 'static> Monitor<A> {
             });
         }
 
-        let seen = entries
-            .iter()
-            .filter(|e| e.state == AdbState::Device)
-            .map(|e| {
-                let id = entry_id(e, &self.props, &mdns);
-                let p = self.props.get(&e.serial);
-                Seen {
-                    model: p
-                        .map(|p| p.model.clone())
-                        .filter(|m| !m.is_empty())
-                        .or_else(|| e.model.clone())
-                        .unwrap_or_else(|| id.clone()),
-                    android: p.map(|p| p.android.clone()).filter(|s| !s.is_empty()),
-                    sdk: p.and_then(|p| p.sdk),
-                    address: entry_address(e, &id, &mdns),
-                    id,
-                }
-            })
-            .collect();
+        let seen = seen_devices(&entries, &mdns, &self.props, known);
 
         // The connections go on in the background; each wakes the loop when it ends, and the list is read again then.
         Ok(PollResult {
@@ -634,6 +669,57 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].transport, Some(Transport::Usb));
         assert_eq!(d[0].adb_serial.as_deref(), Some("ABC123"));
+    }
+
+    // The inputs of the tests below follow the shapes adb prints (checked against the real adb); every value is invented.
+
+    #[test]
+    fn an_online_device_without_a_serial_is_not_remembered_under_its_address() {
+        // adb lists it, but its serial could not be read and nothing announces it: an address is not an identity.
+        let entries = parse_devices("192.168.1.9:41000 device model:Pixel_7\n");
+        let seen = seen_devices(&entries, &[], &PropsMap::new(), &[]);
+        assert!(seen.is_empty(), "remembered a device under its address: {seen:?}");
+    }
+
+    #[test]
+    fn an_online_device_is_recognised_by_the_address_it_was_connected_at() {
+        // The serial could not be read this time, but this paired device was connected at exactly this address.
+        let known = [known("ABC123")];
+        let entries = parse_devices("192.168.1.5:40000 device model:Pixel_7\n");
+        let seen = seen_devices(&entries, &[], &PropsMap::new(), &known);
+        assert_eq!(seen.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["ABC123"]);
+        let devices = build_devices(&entries, &[], &PropsMap::new(), &known);
+        assert_eq!(devices.len(), 1, "{devices:?}");
+        assert_eq!(devices[0].id, "ABC123");
+        assert_eq!(devices[0].state, DeviceState::Online);
+        assert!(devices[0].known);
+    }
+
+    #[test]
+    fn a_stale_entry_at_an_old_port_is_not_a_second_device() {
+        // The paired device announces a new port; adb still lists the entry at the old one.
+        let known = [known("ABC123")];
+        let mdns = parse_mdns("adb-ABC123-aaaaaa\t_adb-tls-connect._tcp.\t192.168.1.5:41111\n");
+        let entries = parse_devices("192.168.1.5:40000 offline\n");
+        let devices = build_devices(&entries, &mdns, &PropsMap::new(), &known);
+        let ids: Vec<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["ABC123"], "{devices:?}");
+    }
+
+    #[test]
+    fn an_offline_entry_nobody_can_name_is_not_a_device() {
+        let entries = parse_devices("192.168.1.200:40000 offline\n");
+        let devices = build_devices(&entries, &[], &PropsMap::new(), &[]);
+        assert!(devices.is_empty(), "listed an unnamed entry: {devices:?}");
+    }
+
+    #[test]
+    fn a_kept_record_named_by_an_address_is_not_a_device() {
+        // Older versions kept devices under their address when the serial could not be read.
+        let mut record = known("192.168.1.5:40000");
+        record.last_address = Some("192.168.1.5:40000".into());
+        let devices = build_devices(&[], &[], &PropsMap::new(), &[record]);
+        assert!(devices.is_empty(), "listed a record named by an address: {devices:?}");
     }
 
     #[test]

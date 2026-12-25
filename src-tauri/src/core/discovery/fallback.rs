@@ -6,7 +6,7 @@
 //! This is the plan only: which devices to try now. It touches no network and reads the time it is given, so
 //! it is tested with a clock of its own.
 
-use super::{PropsMap, entry_id};
+use super::{PropsMap, entry_id, is_hardware_id};
 use crate::core::adb::{AdbEntry, AdbState, MdnsKind, MdnsService, parse_user_address};
 use crate::core::model::KnownDevice;
 use std::collections::HashMap;
@@ -74,11 +74,12 @@ pub fn plan_fallback(
     max: usize,
 ) -> Vec<Candidate> {
     let mut candidates: Vec<(u64, Candidate)> = Vec::new();
-    for device in known {
+    for device in known.iter().filter(|d| is_hardware_id(&d.id)) {
         // The address is read as an address (the same rule as the one a user types); text that is not one is not tried.
         let Some(address) = device.last_address.as_deref().and_then(parse_user_address) else { continue };
         let connected = entries.iter().any(|e| {
-            e.state == AdbState::Device && (entry_id(e, props, mdns) == device.id || e.network_address() == Some(address))
+            e.state == AdbState::Device
+                && (entry_id(e, props, mdns, known).as_deref() == Some(device.id.as_str()) || e.network_address() == Some(address))
         });
         // A device that announces itself is connected by its announcement (at the port it announces).
         let announced = mdns.iter().any(|m| m.kind != MdnsKind::Pairing && m.serial().as_deref() == Some(device.id.as_str()));
@@ -128,6 +129,18 @@ mod tests {
 
     fn ids(candidates: &[Candidate]) -> Vec<&str> {
         candidates.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_record_named_by_an_address_is_not_tried_as_a_device() {
+        // Older versions kept a device under its address when the serial could not be read; it is not a device, and
+        // the real one (named by its serial) is tried at its own address.
+        let devices = [
+            known("192.0.2.10:40000", Some("192.0.2.10:40000"), 9),
+            known("aaa", Some("192.0.2.10:41000"), 5),
+        ];
+        let planned = plan(&devices, "", "", &FallbackState::new(), &PropsMap::new());
+        assert_eq!(ids(&planned), ["aaa"]);
     }
 
     #[test]

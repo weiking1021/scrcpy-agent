@@ -256,6 +256,8 @@ export type CoreError =
   | { code: "already_open" }
   | { code: "not_available" }
   | { code: "pair_not_confirmed"; detail: string }
+  | { code: "pair_refused"; detail: string }
+  | { code: "pair_no_answer" }
   | { code: "no_proxy" }
   | { code: "control_unavailable" }
   | { code: "invalid_package" }
@@ -294,6 +296,8 @@ export const CORE_ERROR_CODES = [
   "already_open",
   "not_available",
   "pair_not_confirmed",
+  "pair_refused",
+  "pair_no_answer",
   "no_proxy",
   "control_unavailable",
   "invalid_package",

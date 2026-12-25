@@ -359,6 +359,8 @@
   "error.not_online": "The device is not ready.",
   "error.already_open": "The screen of this device is already open.",
   "error.pair_not_confirmed": "Pairing could not be confirmed: the device did not connect afterwards. Check the code and try again.",
+  "error.pair_refused": "The device did not accept the pairing. Check that the code is the one the device shows now (after a failed try the device shows a new one), then try again.",
+  "error.pair_no_answer": "The device took the connection but did not finish pairing in time, so the code is probably not the problem. Keep the screen of the device on and the pairing window open, make sure both are on the same Wi-Fi, and try again. If it keeps happening, turn Wireless debugging off and on on the device.",
   "error.no_proxy": "This screen was not opened with the proxy. Turn on the proxy in the settings and open the screen again.",
   "error.control_unavailable": "The control channel of this screen is not available.",
   "error.invalid_package": "That is not an app package name.",

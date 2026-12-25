@@ -359,6 +359,8 @@
   "error.not_online": "裝置尚未就緒。",
   "error.already_open": "這台裝置的畫面已經開啟。",
   "error.pair_not_confirmed": "無法確認配對成功：配對後裝置沒有連上。請檢查配對碼後再試一次。",
+  "error.pair_refused": "裝置沒有接受這次配對。請確認輸入的是裝置現在顯示的配對碼（配對失敗後，裝置會換一組新碼），再試一次。",
+  "error.pair_no_answer": "裝置接受了連線，但沒有在時間內完成配對，所以問題大多不在配對碼。請讓裝置的螢幕保持亮著、配對視窗保持開啟，並確認它與電腦在同一個 Wi-Fi，再試一次。如果一直發生，請在裝置上把「無線偵錯」關掉再重新打開。",
   "error.no_proxy": "這個畫面不是用代理開啟的。請在設定裡開啟代理，再重新開啟畫面。",
   "error.control_unavailable": "這個畫面的控制通道無法使用。",
   "error.invalid_package": "這不是 App 的套件名稱。",

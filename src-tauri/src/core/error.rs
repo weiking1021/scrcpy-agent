@@ -34,6 +34,13 @@ pub enum CoreError {
     /// the user can read it; nothing branches on it.
     #[error("pairing could not be confirmed: {0}")]
     PairNotConfirmed(String),
+    /// adb answered that pairing failed (usually a wrong or expired code). Carries adb's own text, for showing only.
+    #[error("the device refused to pair: {0}")]
+    PairRefused(String),
+    /// Pairing did not end within the time given, however many times it was tried: the device took the
+    /// connection but never finished the handshake.
+    #[error("the device did not finish pairing")]
+    PairNoAnswer,
     /// This device's screen is not open with a proxy: it is not open, or it was
     /// opened without the proxy (so there is no video to follow and no way to
     /// send it control messages).

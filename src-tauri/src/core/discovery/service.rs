@@ -213,7 +213,7 @@ impl DeviceService {
 
     async fn pair_with(&self, target: SocketAddr, code: &str) -> Result<(), CoreError> {
         let adb = self.ctx.adb()?;
-        let message = adb.pair(target, code).await?;
+        let message = pair_attempts(&adb, target, code, PAIR_LIMIT, PAIR_ATTEMPTS).await?;
         // After pairing the device still has to be connected, on a different
         // port than the pairing one. Success is decided by the device showing
         // up in adb's list; adb's message is only shown if that never happens.
@@ -360,6 +360,36 @@ pub(crate) fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// How long one try at pairing is waited for. Pairing that works takes well under a second; a device whose
+/// handshake stalls leaves adb waiting for twenty seconds.
+const PAIR_LIMIT: Duration = Duration::from_secs(8);
+
+/// How many times pairing is tried when it does not end in time (with the same code, on a new connection).
+const PAIR_ATTEMPTS: u32 = 2;
+
+/// Asks the device to pair. Whatever adb answers within `limit` is the answer: a refusal is final (the code was
+/// wrong or is out of date, trying again would only use it up), while an attempt that does not end in time is
+/// tried again, `attempts` times in all, and then reported as `PairNoAnswer`.
+async fn pair_attempts(
+    adb: &impl AdbApi,
+    target: SocketAddr,
+    code: &str,
+    limit: Duration,
+    attempts: u32,
+) -> Result<String, CoreError> {
+    for _ in 0..attempts.max(1) {
+        match tokio::time::timeout(limit, adb.pair(target, code)).await {
+            Ok(Ok(message)) => return Ok(message),
+            // adb said no: what it says is for showing, nothing branches on it.
+            Ok(Err(AdbError::Fail(text))) => return Err(CoreError::PairRefused(text)),
+            Ok(Err(other)) => return Err(CoreError::from(other)),
+            // It did not end in time: the next try is on a new connection.
+            Err(_) => {}
+        }
+    }
+    Err(CoreError::PairNoAnswer)
+}
+
 /// A wireless-debugging pairing code is exactly six decimal digits.
 fn valid_pairing_code(code: &str) -> bool {
     code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
@@ -435,6 +465,101 @@ mod tests {
     async fn watching_asks_again_soon_after_a_failure_that_may_pass() {
         let asked = asks_within(AdbError::Io(std::io::ErrorKind::ConnectionRefused), Duration::from_millis(300)).await;
         assert!(asked >= 3, "asked {asked} times");
+    }
+
+    /// An adb that only knows how to pair, in the way the test says for each try (the last way goes on for the
+    /// tries after it). Every other question is answered with "not supported".
+    struct Pairing {
+        ways: Vec<Way>,
+        tries: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Clone)]
+    enum Way {
+        /// The connection is taken, and nothing more happens.
+        Stall,
+        /// adb says pairing failed.
+        Refuse(&'static str),
+        /// Paired.
+        Succeed(&'static str),
+    }
+
+    impl Pairing {
+        fn new(ways: Vec<Way>) -> Self {
+            Pairing { ways, tries: Default::default() }
+        }
+        fn tries(&self) -> usize {
+            self.tries.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AdbApi for Pairing {
+        type Tracker = Never;
+        async fn track_devices(&self) -> Result<Never, AdbError> {
+            Err(AdbError::Unsupported)
+        }
+        async fn devices(&self) -> Result<Vec<AdbEntry>, AdbError> {
+            Err(AdbError::Unsupported)
+        }
+        async fn forwards(&self) -> Result<Vec<Forward>, AdbError> {
+            Err(AdbError::Unsupported)
+        }
+        async fn mdns_services(&self) -> Result<Vec<MdnsService>, AdbError> {
+            Err(AdbError::Unsupported)
+        }
+        async fn shell(&self, _: &str, _: &str) -> Result<ShellOutput, AdbError> {
+            Err(AdbError::Unsupported)
+        }
+        async fn connect(&self, _: SocketAddr) -> Result<String, AdbError> {
+            Err(AdbError::Unsupported)
+        }
+        async fn disconnect(&self, _: SocketAddr) -> Result<String, AdbError> {
+            Err(AdbError::Unsupported)
+        }
+        async fn pair(&self, _: SocketAddr, _: &str) -> Result<String, AdbError> {
+            let n = self.tries.fetch_add(1, Ordering::SeqCst);
+            match self.ways[n.min(self.ways.len() - 1)].clone() {
+                Way::Stall => {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    Err(AdbError::Closed)
+                }
+                Way::Refuse(text) => Err(AdbError::Fail(text.into())),
+                Way::Succeed(text) => Ok(text.into()),
+            }
+        }
+    }
+
+    /// Runs the pairing with a short limit, and never waits for it longer than a few seconds.
+    async fn pair_with_short_limit(adb: &Pairing, attempts: u32) -> Result<String, CoreError> {
+        let target: SocketAddr = "192.0.2.7:40000".parse().unwrap();
+        let limit = Duration::from_millis(60);
+        tokio::time::timeout(Duration::from_secs(3), pair_attempts(adb, target, "123456", limit, attempts))
+            .await
+            .expect("pairing did not end within the time it was given")
+    }
+
+    #[tokio::test]
+    async fn pairing_that_never_ends_is_tried_again_and_then_reported_as_no_answer() {
+        let adb = Pairing::new(vec![Way::Stall]);
+        assert_eq!(pair_with_short_limit(&adb, 2).await, Err(CoreError::PairNoAnswer));
+        assert_eq!(adb.tries(), 2);
+    }
+
+    #[tokio::test]
+    async fn pairing_that_stalls_once_is_paired_by_the_second_try() {
+        let adb = Pairing::new(vec![Way::Stall, Way::Succeed("Successfully paired")]);
+        assert_eq!(pair_with_short_limit(&adb, 2).await, Ok("Successfully paired".to_string()));
+        assert_eq!(adb.tries(), 2);
+    }
+
+    #[tokio::test]
+    async fn pairing_that_adb_refuses_is_reported_as_refused_and_is_not_tried_again() {
+        let adb = Pairing::new(vec![Way::Refuse("some words of adb")]);
+        assert_eq!(
+            pair_with_short_limit(&adb, 2).await,
+            Err(CoreError::PairRefused("some words of adb".to_string()))
+        );
+        assert_eq!(adb.tries(), 1);
     }
 
     #[test]
