@@ -1,0 +1,6 @@
+# One Rust for every machine and for CI: a newer one changed where cargo puts the test
+# programs and turned the checks red without a change of the project. Raise it on purpose, and
+# keep the images of the Dockerfile at the same version.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy"]

@@ -25,7 +25,12 @@ function Register-Package {
     # different identity and is never passed to Remove-AppxPackage.
     $existing = Get-AppxPackage -Name $name
     if ($name -eq 'ScrcpyAgent.Widget') {
-        # Update in place so pinned widgets and their custom state survive.
+        # Update in place so pinned widgets and their custom state survive. Windows refuses
+        # one version at two folders (0x80073D0B), so only then the old one is removed first.
+        $version = ([xml](Get-Content -LiteralPath $ManifestPath -Raw)).Package.Identity.Version
+        if ($existing -and $existing.Version -eq $version -and $existing.InstallLocation -ne $ExternalLocation) {
+            $existing | Remove-AppxPackage
+        }
         Add-AppxPackage -Path $ManifestPath -Register -ExternalLocation $ExternalLocation -ForceApplicationShutdown -ForceUpdateFromAnyVersion
     } else {
         if ($existing) { $existing | Remove-AppxPackage }
@@ -116,7 +121,10 @@ if ($Action -eq 'Disable') {
         if ($name -eq 'ScrcpyAgent.Widget' -and $installed.InstallLocation) {
             $provider = Join-Path $installed.InstallLocation 'ScrcpyAgent.Widget.exe'
             if (Test-Path -LiteralPath $provider) {
-                Start-Process -FilePath $provider -ArgumentList '--shutdown' -WindowStyle Hidden -Wait
+                # Asking it to end is a courtesy: a provider that cannot run must not
+                # keep its own package from being removed.
+                try { Start-Process -FilePath $provider -ArgumentList '--shutdown' -WindowStyle Hidden -Wait }
+                catch { Write-Warning $_ }
             }
         }
         $installed | Remove-AppxPackage

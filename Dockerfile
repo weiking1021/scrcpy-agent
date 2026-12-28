@@ -14,7 +14,8 @@
 # The executable needs the system libraries of Tauri on the machine that runs it
 # (WebKitGTK 4.1 and the Ayatana app indicator; see "runtime" below).
 
-FROM rust:1-bookworm AS base
+# (The Rust version of every stage is the one of rust-toolchain.toml.)
+FROM rust:1.99.1-bookworm AS base
 
 # The system libraries Tauri 2 needs to build on Debian/Ubuntu.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -92,7 +93,7 @@ RUN --mount=type=cache,target=/root/.nuget/packages \
       -p:EnableWindowsTargeting=true -p:RestoreLockedMode=true -p:NuGetAudit=false \
       -p:Version="$version" -p:DebugType=None -p:DebugSymbols=false
 
-FROM rust:1-trixie AS windows
+FROM rust:1.99.1-trixie AS windows
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential curl ca-certificates pkg-config nsis lld llvm clang zip \
       libayatana-appindicator3-dev \
@@ -149,7 +150,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
 ENV NDK_HOME=/opt/android-sdk/ndk/28.0.13004108
 ENV PATH="/usr/local/cargo/bin:${PATH}"
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target aarch64-linux-android \
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1 --target aarch64-linux-android \
  && "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.0.13004108'
 
 FROM android-tools AS android
